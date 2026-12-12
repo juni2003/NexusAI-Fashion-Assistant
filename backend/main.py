@@ -14,10 +14,14 @@ Lock this down to your Vercel frontend URL in production.
 """
 
 import json
+import logging
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from tenacity import RetryError
+
+logger = logging.getLogger(__name__)
 
 from graph import nexus_graph
 
@@ -56,7 +60,7 @@ class Message(BaseModel):
 
 class ChatRequest(BaseModel):
     message:      str
-    chat_history: list[Message] = []    # Last N turns for conversation memory
+    chat_history: list[Message] = Field(default_factory=list)    # Last N turns for conversation memory
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -130,8 +134,19 @@ async def chat(request: ChatRequest):
             yield f"data: {payload}\n\n"
 
         except Exception as e:
-            # Send error as SSE so frontend can display it gracefully
-            payload = json.dumps({"type": "error", "content": f"An error occurred: {str(e)}"})
+            # Unwrap tenacity's RetryError so the user (and the logs) show the
+            # real cause — e.g. "400 model_decommissioned" — not
+            # "RetryError[<Future ... raised BadRequestError>]".
+            cause = e
+            if isinstance(e, RetryError):
+                last_exc = e.last_attempt.exception() if e.last_attempt else None
+                if last_exc is not None:
+                    cause = last_exc
+            logger.exception("chat failed: %s", cause)
+            payload = json.dumps({
+                "type": "error",
+                "content": f"Sorry, something went wrong while replying. ({type(cause).__name__}: {cause})",
+            })
             yield f"data: {payload}\n\n"
 
     return StreamingResponse(

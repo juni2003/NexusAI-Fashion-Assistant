@@ -27,10 +27,16 @@ The graph returns a dict with:
 import os
 import json
 from typing import TypedDict, Annotated
-from groq import Groq
+from groq import (
+    Groq,
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+)
 from langgraph.graph import StateGraph, END
 from flashrank import Ranker, RerankRequest
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from dotenv import load_dotenv
 
 from database import embed_query, search_products, search_support
@@ -70,16 +76,57 @@ class AgentState(TypedDict):
 
 
 # ── Helper: call Groq with retry on rate limit ───────────────────────────────
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
+# NOTE: "llama3-8b-8192" was shut down by Groq on 2025-08-30 and its
+# replacement "llama-3.1-8b-instant" on 2026-08-16; every call to either
+# returns HTTP 400 BadRequestError ("model_decommissioned"). Groq's current
+# recommended replacement (deprecations page, checked 2026-12-12) is
+# "openai/gpt-oss-20b". The model is overridable via the GROQ_MODEL env var
+# so the next deprecation is a config change on Render, not a code deploy.
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+
+
+def get_groq_model() -> str:
+    return os.getenv("GROQ_MODEL") or DEFAULT_GROQ_MODEL
+
+
+def sanitize_history(history: list[dict] | None, limit: int = 8) -> list[dict]:
+    """Keep only well-formed user/assistant turns for the provider.
+
+    The frontend sends chat_history verbatim, so a stray system role, empty
+    string, or non-string content would make Groq reject the whole request
+    with a 400. Drop anything that isn't a non-empty user/assistant message.
+    """
+    clean: list[dict] = []
+    for msg in history or []:
+        if not isinstance(msg, dict):
+            continue
+        role, content = msg.get("role"), msg.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            clean.append({"role": role, "content": content.strip()})
+    return clean[-limit:]
+
+
+# Only transient failures are worth retrying. A 400 BadRequestError (bad /
+# decommissioned model, malformed messages) will fail identically on retry —
+# retrying it just turned the real error into an opaque tenacity RetryError.
+RETRYABLE_GROQ_ERRORS = (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError)
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type(RETRYABLE_GROQ_ERRORS),
+    reraise=True,
+)
 def call_groq(messages: list[dict], temperature: float = 0.3) -> str:
     client = get_groq()
     response = client.chat.completions.create(
-        model="llama3-8b-8192", # Using a common Groq-native model
+        model=get_groq_model(),
         messages=messages,
         temperature=temperature,
-        max_tokens=1024,
+        max_completion_tokens=1024,
     )
-    return response.choices[0].message.content
+    return response.choices[0].message.content or ""
 
 
 # ── Node 1: Router ────────────────────────────────────────────────────────────
@@ -165,7 +212,7 @@ def sales_node(state: AgentState) -> AgentState:
     ])
 
     # Step 4: Build conversation history for memory
-    history_messages = state.get("chat_history", [])[-8:]   # last 4 turns (user+assistant)
+    history_messages = sanitize_history(state.get("chat_history", []))  # last 4 turns, provider-safe
 
     system_prompt = """You are NexusAI, a friendly and knowledgeable fashion shopping assistant for an online clothing store.
 Your personality: enthusiastic, helpful, concise. You speak like a real fashion-savvy sales associate — not a robot.
@@ -237,7 +284,7 @@ def support_node(state: AgentState) -> AgentState:
     context = "\n\n---\n\n".join([d["content"] for d in docs])
 
     # Build conversation history
-    history_messages = state.get("chat_history", [])[-8:]
+    history_messages = sanitize_history(state.get("chat_history", []))
 
     system_prompt = """You are NexusAI, a helpful customer support assistant for NexusStore, an online fashion retailer.
 
