@@ -63,6 +63,21 @@ class FakeGroq:
         self.completions = self.chat.completions
 
 
+class OldSDKCompletions:
+    """Mimics groq==0.13.0 (pinned in requirements.txt): create() accepts
+    only the legacy max_tokens. Passing max_completion_tokens raises
+    TypeError — exactly the live-site failure this guards against."""
+
+    def __init__(self):
+        self.calls = []
+
+    def create(self, *, model, messages, temperature, max_tokens=None):
+        self.calls.append(
+            {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        )
+        return _Resp("old-sdk-ok")
+
+
 def _bad_request():
     import httpx
     from groq import BadRequestError
@@ -108,6 +123,17 @@ class TestCallGroq(unittest.TestCase):
         self.assertEqual(out, "SALES")
         self.assertEqual(fake.completions.calls[0]["model"], "openai/gpt-oss-20b")
         self.assertNotIn("max_tokens", fake.completions.calls[0])
+
+    def test_works_with_old_sdk_max_tokens_signature(self):
+        # groq==0.13.0 deployed on Render: no max_completion_tokens kwarg.
+        fake = FakeGroq("unused")
+        fake.chat.completions = OldSDKCompletions()
+        fake.completions = fake.chat.completions
+        graph._groq_client = fake
+        self.addCleanup(lambda: setattr(graph, "_groq_client", None))
+        out = graph.call_groq([{"role": "user", "content": "hi"}])
+        self.assertEqual(out, "old-sdk-ok")
+        self.assertEqual(fake.completions.calls[0]["max_tokens"], 1024)
 
     def test_none_content_becomes_empty_string(self):
         fake = self._install(None)
