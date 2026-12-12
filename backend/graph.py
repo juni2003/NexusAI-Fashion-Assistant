@@ -24,6 +24,7 @@ The graph returns a dict with:
     "route"    : str            -- Which route was taken
 """
 
+import inspect
 import os
 import json
 from typing import TypedDict, Annotated
@@ -112,6 +113,27 @@ def sanitize_history(history: list[dict] | None, limit: int = 8) -> list[dict]:
 RETRYABLE_GROQ_ERRORS = (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError)
 
 
+def _completion_limit_kwarg(create_fn) -> str:
+    """Name of the token-limit kwarg the installed Groq SDK accepts.
+
+    requirements.txt pins groq==0.13.0, whose Completions.create() only
+    accepts the legacy ``max_tokens`` — passing ``max_completion_tokens``
+    (the name newer SDKs use) raises TypeError before any request is made.
+    Pick based on the actual signature so this works on old and new SDKs.
+    """
+    try:
+        params = inspect.signature(create_fn).parameters
+    except (TypeError, ValueError):
+        return "max_tokens"
+    if "max_completion_tokens" in params:
+        return "max_completion_tokens"
+    if "max_tokens" in params:
+        return "max_tokens"
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=2, max=10),
@@ -120,11 +142,12 @@ RETRYABLE_GROQ_ERRORS = (RateLimitError, InternalServerError, APIConnectionError
 )
 def call_groq(messages: list[dict], temperature: float = 0.3) -> str:
     client = get_groq()
-    response = client.chat.completions.create(
+    create = client.chat.completions.create
+    response = create(
         model=get_groq_model(),
         messages=messages,
         temperature=temperature,
-        max_completion_tokens=1024,
+        **{_completion_limit_kwarg(create): 1024},
     )
     return response.choices[0].message.content or ""
 
